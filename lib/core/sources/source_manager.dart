@@ -448,6 +448,24 @@ class SourceManager extends ChangeNotifier {
         sitesOverride: sitesOverride,
       );
 
+  /// Fetches ONE extra result page for [site] during search infinite scroll.
+  /// Returns an empty list for pan sites (they do not paginate the same way)
+  /// or on any error, so the caller can simply stop advancing the cursor.
+  Future<List<VodItem>> searchMorePage(
+    SiteConfig site,
+    String keyword,
+    int page,
+  ) async {
+    if (site.type == SiteType.panHtml) return const [];
+    try {
+      return await _cmsEngine
+          .search(site, keyword, page: page)
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<void> setActiveSite(String siteKey, {bool refreshHome = true}) async {
     if (siteKey == _activeSiteKey && !_homeData.isEmpty && !refreshHome) return;
     _activeSiteKey = siteKey;
