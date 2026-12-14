@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/playback_models.dart';
+import '../../core/models/site_config.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/pinyin_suggest_service.dart';
 import '../../core/sources/source_manager.dart';
@@ -93,6 +94,15 @@ class SearchPageState extends State<SearchPage> {
   String _activeKeyword = '';
   String _selectedSiteFilter = ''; // '' = all sites
 
+  // ---- Search infinite scroll (load more pages while the user scrolls) ----
+  /// Last fetched page per site key (page 1 comes from aggregateSearch).
+  final Map<String, int> _sitePageCursor = {};
+  /// Sites whose extra pages returned empty / hit the cap → stop retrying.
+  final Set<String> _sitesExhausted = {};
+  bool _loadingMore = false;
+  static const int _maxExtraPages = 60; // 50 items/page upstream → 3000 cap
+  static const double _loadMoreAheadPx = 900;
+
   bool _isTvMode(BuildContext context) =>
       widget.forceTvMode ?? CupoDeviceProfile.isTvMode(context);
 
@@ -138,6 +148,7 @@ class SearchPageState extends State<SearchPage> {
     super.initState();
     _ownsScrollController = widget.scrollController == null;
     _scrollController = widget.scrollController ?? ScrollController();
+    _scrollController.addListener(_onScrollForMore);
     widget.sourceManager.addListener(_onManagerChanged);
     if (widget.externalQuery != null &&
         widget.externalQuery!.trim().isNotEmpty) {
@@ -168,6 +179,7 @@ class SearchPageState extends State<SearchPage> {
   @override
   void dispose() {
     widget.sourceManager.removeListener(_onManagerChanged);
+    _scrollController.removeListener(_onScrollForMore);
     _suggestDebounce?.cancel();
     _tvAutoSearchDebounce?.cancel();
     _searchSub?.cancel();
@@ -224,6 +236,9 @@ class SearchPageState extends State<SearchPage> {
       _doubanAttemptedKeys.clear();
       _doubanQueue.clear();
       _doubanInFlight = 0;
+      _sitePageCursor.clear();
+      _sitesExhausted.clear();
+      _loadingMore = false;
       _pendingFocusFirstResult = false;
     });
   }
@@ -399,6 +414,9 @@ class SearchPageState extends State<SearchPage> {
       _doubanAttemptedKeys.clear();
       _doubanQueue.clear();
       _doubanInFlight = 0;
+      _sitePageCursor.clear();
+      _sitesExhausted.clear();
+      _loadingMore = false;
       _pendingFocusFirstResult = focusFirstResultOnArrive;
       if (!isInitials) {
         _suggestions = const [];
@@ -468,6 +486,139 @@ class SearchPageState extends State<SearchPage> {
     _chunks
       ..clear()
       ..addAll(backfilled);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Search infinite scroll
+  //
+  // aggregateSearch() only ever requests page 1 per site. Many CMS backends
+  // (including the tangbure replica) cap one page at 50 items, so a plain
+  // search shows far fewer results than actually exist. When the user scrolls
+  // near the bottom of the poster wall we advance a per-site page cursor and
+  // merge the fresh items into the matching chunk, deduplicating by vod id.
+  // ---------------------------------------------------------------------------
+
+  void _onScrollForMore() {
+    if (_loadingMore || _isSearching) return;
+    if (_activeKeyword.isEmpty || _chunks.isEmpty) return;
+    if (!_scrollController.hasClients) return;
+
+    final pos = _scrollController.position;
+    if (pos.pixels < pos.maxScrollExtent - _loadMoreAheadPx) return;
+
+    unawaited(_loadMorePages());
+  }
+
+  Future<void> _loadMorePages() async {
+    if (_loadingMore) return;
+    _loadingMore = true;
+    final seq = _searchSeq;
+    final kw = _activeKeyword;
+    var anyAdded = false;
+
+    try {
+      // Snapshot the sites we still can extend.
+      final pending = <({String siteKey, SiteConfig site})>[];
+      for (final chunk in _chunks) {
+        final siteKey = chunk.siteKey;
+        if (siteKey.isEmpty || _sitesExhausted.contains(siteKey)) continue;
+        final next = (_sitePageCursor[siteKey] ?? 1) + 1;
+        if (next > _maxExtraPages) {
+          _sitesExhausted.add(siteKey);
+          continue;
+        }
+        SiteConfig? site;
+        for (final s in widget.sourceManager.sites) {
+          if (s.key == siteKey) {
+            site = s;
+            break;
+          }
+        }
+        if (site == null || !site.searchable) {
+          _sitesExhausted.add(siteKey);
+          continue;
+        }
+        pending.add((siteKey: siteKey, site: site));
+      }
+
+      // Small concurrency keeps 4+ sites responsive without hammering them.
+      const workers = 3;
+      var idx = 0;
+      Future<void> worker() async {
+        while (idx < pending.length) {
+          if (!mounted || seq != _searchSeq) return;
+          final job = pending[idx++];
+
+          // A deep-search backend may already have returned pages 1..20 inside
+          // the first response (server-side merged paging), so the next pages
+          // can come back fully duplicated. Keep advancing within one bounded
+          // run until either fresh items appear, the site runs dry, or we hit
+          // the page cap. 24 covers the 1000-item fast stage of the tangbure
+          // replica (pages 2..20 duplicates + first genuinely new page).
+          const maxSkip = 24;
+          for (var attempt = 0; attempt < maxSkip; attempt++) {
+            var page = (_sitePageCursor[job.siteKey] ?? 1) + 1;
+            if (page > _maxExtraPages) {
+              _sitesExhausted.add(job.siteKey);
+              break;
+            }
+            final items = await widget.sourceManager
+                .searchMorePage(job.site, kw, page);
+            if (!mounted || seq != _searchSeq) return;
+            _sitePageCursor[job.siteKey] = page;
+
+            if (items.isEmpty) {
+              _sitesExhausted.add(job.siteKey);
+              break;
+            }
+            final chunkIdx =
+                _chunks.indexWhere((c) => c.siteKey == job.siteKey);
+            if (chunkIdx < 0) break;
+            final chunk = _chunks[chunkIdx];
+            final known = chunk.items.map((e) => e.id).toSet();
+            final fresh = items.where((e) => known.add(e.id)).toList();
+            if (fresh.isNotEmpty) {
+              _chunks[chunkIdx] = SearchChunk(
+                siteKey: chunk.siteKey,
+                siteName: chunk.siteName,
+                isPanSite: chunk.isPanSite,
+                items: [...chunk.items, ...fresh],
+                completed: chunk.completed,
+                error: chunk.error,
+              );
+              anyAdded = true;
+              break;
+            }
+            // All duplicates → silently advance one more page.
+          }
+        }
+      }
+
+      await Future.wait(List.generate(workers, (_) => worker()));
+
+      if (!mounted || seq != _searchSeq) return;
+      if (anyAdded) {
+        setState(_sortAndBackfillChunks);
+        _scheduleDoubanPosterBackfills(seq);
+      }
+    } finally {
+      _loadingMore = false;
+      // Only re-check when this round actually added items: if the grid is
+      // still short of filling the viewport we keep extending it. When no
+      // progress was made, stop — otherwise the post-frame callback would
+      // re-trigger forever on an exhausted search.
+      if (anyAdded) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || seq != _searchSeq) return;
+          if (_scrollController.hasClients) {
+            final pos = _scrollController.position;
+            if (pos.maxScrollExtent - pos.pixels < 1) {
+              _onScrollForMore();
+            }
+          }
+        });
+      }
+    }
   }
 
   void _handlePosterInvalid(String badUrl) {

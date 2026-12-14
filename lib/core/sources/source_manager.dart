@@ -504,6 +504,30 @@ class SourceManager extends ChangeNotifier {
         sitesOverride: sitesOverride,
       );
 
+  /// Fetches ONE extra result page for [site] during search infinite scroll.
+  ///
+  /// Mirrors the type dispatch used by [aggregateSearch] so CMS, CatVodOpen JS
+  /// and pan sites all advance correctly. Pan sites do not paginate the same
+  /// way, and any error yields an empty list so the caller simply stops
+  /// advancing that site's cursor.
+  Future<List<VodItem>> searchMorePage(
+    SiteConfig site,
+    String keyword,
+    int page,
+  ) async {
+    try {
+      final items = await (switch (site.type) {
+        SiteType.catvodJs => _catvodJsEngine.search(site, keyword, page: page),
+        SiteType.panHtml => Future<List<VodItem>>.value(const []),
+        SiteType.cmsJson || SiteType.cmsXml =>
+          _cmsEngine.search(site, keyword, page: page),
+      }).timeout(const Duration(seconds: 10));
+      return items;
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<void> setActiveSite(String siteKey, {bool refreshHome = true}) async {
     if (siteKey == _activeSiteKey && !_homeData.isEmpty && !refreshHome) return;
     _activeSiteKey = siteKey;
